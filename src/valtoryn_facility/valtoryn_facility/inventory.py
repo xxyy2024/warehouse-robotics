@@ -15,7 +15,7 @@ import math
 import sqlite3
 import threading
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -176,12 +176,22 @@ class InventoryManager:
                 )
             )
         self.movements.reverse()
-        self._mov_seq = len(self.movements)
+        # The cache is bounded; compare numeric suffixes across the complete ledger.
+        self._mov_seq = self._conn.execute(
+            "SELECT COALESCE(MAX(CAST(SUBSTR(movement_id, 5) AS INTEGER)), 0) "
+            "FROM inventory_movements"
+        ).fetchone()[0]
 
     def _persist_item(self, item: InventoryItem) -> None:
         if self._conn is None:
             return
-        self._conn.execute(
+        # Preserve standalone commits for catalog initialization and reset.
+        self._write_item(self._conn, item)
+        self._conn.commit()
+
+    # Write one item through a known connection without committing; SQL errors propagate.
+    def _write_item(self, conn: sqlite3.Connection, item: InventoryItem) -> None:
+        conn.execute(
             """
             INSERT OR REPLACE INTO inventory_items
             (sku, name, category, location_node, shelf_code, quantity, min_threshold,
@@ -194,27 +204,46 @@ class InventoryManager:
                 item.unit_weight_kg, item.barcode, item.updated_at,
             ),
         )
-        self._conn.commit()
 
     def _record_movement(self, mov: StockMovement) -> None:
+        # Batch callers own the commit and publish the cache only after it succeeds.
+        if self._conn is not None:
+            self._write_movement(self._conn, mov)
+
+    # Insert one immutable ledger row without committing; collisions propagate to the caller.
+    def _write_movement(self, conn: sqlite3.Connection, mov: StockMovement) -> None:
+        conn.execute(
+            """
+            INSERT INTO inventory_movements
+            (movement_id, timestamp, sku, movement_type, delta, quantity_after,
+             robot_id, order_id, location_node, barcode_scanned, verified, note)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                mov.movement_id, mov.timestamp, mov.sku, mov.movement_type,
+                mov.delta, mov.quantity_after, mov.robot_id, mov.order_id,
+                mov.location_node, mov.barcode_scanned, int(mov.verified), mov.note,
+            ),
+        )
+
+    # Commit an optional item and its movement together, or perform no IO in memory-only mode.
+    # Roll back all pending writes on failure; callers publish memory only after this returns.
+    # Callers hold the inventory lock; larger batches use the non-committing writers instead.
+    def _persist_stock_change(self, item: InventoryItem | None, mov: StockMovement) -> None:
+        conn = self._conn
+        if conn is None:
+            return
+        with conn:
+            if item is not None:
+                self._write_item(conn, item)
+            self._write_movement(conn, mov)
+
+    # Cache one successful movement without writing to SQLite or committing.
+    def _cache_movement(self, mov: StockMovement) -> None:
         self.movements.append(mov)
+        # Keep the existing runtime limit; SQLite retains the complete history.
         if len(self.movements) > 500:
             self.movements = self.movements[-500:]
-        if self._conn is not None:
-            self._conn.execute(
-                """
-                INSERT OR REPLACE INTO inventory_movements
-                (movement_id, timestamp, sku, movement_type, delta, quantity_after,
-                 robot_id, order_id, location_node, barcode_scanned, verified, note)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    mov.movement_id, mov.timestamp, mov.sku, mov.movement_type,
-                    mov.delta, mov.quantity_after, mov.robot_id, mov.order_id,
-                    mov.location_node, mov.barcode_scanned, int(mov.verified), mov.note,
-                ),
-            )
-            self._conn.commit()
 
     def _next_mov_id(self) -> str:
         self._mov_seq += 1
@@ -330,22 +359,23 @@ class InventoryManager:
                 barcode=bc,
                 updated_at=ts,
             )
-            self.items[sku_clean] = item
-            self._persist_item(item)
-            self._record_movement(
-                StockMovement(
-                    movement_id=self._next_mov_id(),
-                    timestamp=ts,
-                    sku=sku_clean,
-                    movement_type="ADD",
-                    delta=item.quantity,
-                    quantity_after=item.quantity,
-                    location_node=item.location_node,
-                    barcode_scanned=item.barcode,
-                    verified=True,
-                    note=f"Registered SKU {sku_clean}",
-                )
+            mov = StockMovement(
+                movement_id=self._next_mov_id(),
+                timestamp=ts,
+                sku=sku_clean,
+                movement_type="ADD",
+                delta=item.quantity,
+                quantity_after=item.quantity,
+                location_node=item.location_node,
+                barcode_scanned=item.barcode,
+                verified=True,
+                note=f"Registered SKU {sku_clean}",
             )
+            # A duplicate movement must roll back the new catalog row as well.
+            self._persist_stock_change(item, mov)
+            # Publish the item and history only after both writes succeed.
+            self.items[sku_clean] = item
+            self._cache_movement(mov)
             return item.to_dict()
 
     def replenish(
@@ -364,22 +394,24 @@ class InventoryManager:
             if item is None:
                 raise KeyError(f"unknown SKU {sku!r}")
             added = min(int(quantity), max(0, item.max_capacity - item.quantity))
-            item.quantity += added
-            item.updated_at = ts
-            self._persist_item(item)
+            # Stage stock changes so a failed transaction needs no memory recovery.
+            updated_item = replace(item, quantity=item.quantity + added, updated_at=ts)
             mov = StockMovement(
                 movement_id=self._next_mov_id(),
                 timestamp=ts,
                 sku=item.sku,
                 movement_type="REPLENISH",
                 delta=added,
-                quantity_after=item.quantity,
+                quantity_after=updated_item.quantity,
                 location_node=item.location_node,
                 barcode_scanned=item.barcode,
                 verified=True,
                 note=note,
             )
-            self._record_movement(mov)
+            # Commit stock and its ledger row together before publishing either.
+            self._persist_stock_change(updated_item, mov)
+            item.quantity, item.updated_at = updated_item.quantity, updated_item.updated_at
+            self._cache_movement(mov)
             return {"item": item.to_dict(), "movement": mov.to_dict(), "added": added}
 
     def record_pickup_verification(
@@ -401,17 +433,17 @@ class InventoryManager:
                 return None
             qty = max(1, int(quantity))
             delta = -min(qty, item.quantity) if item.quantity > 0 else 0
-            item.quantity = max(0, item.quantity + delta)
-            item.updated_at = round(timestamp, 3)
-            self._persist_item(item)
-            self._verified_pickups[order_id] = item.sku
+            # Preserve the shared item until its deduction and movement commit.
+            updated_item = replace(
+                item, quantity=max(0, item.quantity + delta), updated_at=round(timestamp, 3),
+            )
             mov = StockMovement(
                 movement_id=self._next_mov_id(),
                 timestamp=round(timestamp, 3),
                 sku=item.sku,
                 movement_type="VERIFY_PICK",
                 delta=delta,
-                quantity_after=item.quantity,
+                quantity_after=updated_item.quantity,
                 robot_id=robot_id,
                 order_id=order_id,
                 location_node=pickup_node,
@@ -419,7 +451,11 @@ class InventoryManager:
                 verified=True,
                 note=f"Barcode {item.barcode} verified at {pickup_node}",
             )
-            self._record_movement(mov)
+            # A failed insert or commit leaves stock and verification unchanged.
+            self._persist_stock_change(updated_item, mov)
+            item.quantity, item.updated_at = updated_item.quantity, updated_item.updated_at
+            self._verified_pickups[order_id] = item.sku
+            self._cache_movement(mov)
             return mov
 
     def record_delivery_verification(
@@ -440,7 +476,6 @@ class InventoryManager:
             item = self.items.get(resolved_sku.upper()) if resolved_sku else self.find_by_node(dropoff_node)
             if item is None:
                 return None
-            self._verified_deliveries[order_id] = item.sku
             mov = StockMovement(
                 movement_id=self._next_mov_id(),
                 timestamp=round(timestamp, 3),
@@ -455,7 +490,10 @@ class InventoryManager:
                 verified=True,
                 note=f"Delivered {quantity}x {item.sku} ({item.barcode}) to {dropoff_node}",
             )
-            self._record_movement(mov)
+            # Do not mark delivery verified until the ledger commit succeeds.
+            self._persist_stock_change(None, mov)
+            self._verified_deliveries[order_id] = item.sku
+            self._cache_movement(mov)
             return mov
 
     def verification_status(self, order_id: str) -> dict[str, Any]:

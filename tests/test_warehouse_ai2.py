@@ -14,6 +14,7 @@ Tests real functionality (never stubbed pass-throughs):
 from __future__ import annotations
 
 import json
+import sqlite3
 import tempfile
 import threading
 import unittest
@@ -24,6 +25,7 @@ from valtoryn_facility.api import OrderService, make_server
 from valtoryn_facility.coordinator import FleetCoordinator, OrderState, RobotState
 from valtoryn_facility.facility_model import load_facility
 from valtoryn_facility.inventory import InventoryManager
+from valtoryn_facility.inventory_ops import ReservationLedger
 from valtoryn_facility.pathfinding import (
     ObstacleManager,
     compare_algorithms,
@@ -120,6 +122,279 @@ class TestPathfindingEngine(unittest.TestCase):
 
 
 class TestInventoryManager(unittest.TestCase):
+    # Reopening a bounded cache must preserve every row and continue the full sequence.
+    def test_movement_sequence_and_history_survive_restart(self) -> None:
+        for count, added in ((0, 1), (200, 1), (201, 1), (301, 50)):
+            with self.subTest(count=count), tempfile.TemporaryDirectory() as tmp:
+                db = Path(tmp) / "inv.db"
+                inv = InventoryManager(db_path=db)
+                self.addCleanup(inv.close)
+                sku = "SKU-101"
+                if count:
+                    sku = "SKU-HISTORY"
+                    inv.add_item(sku=sku, name="History", quantity=0, max_capacity=1000)
+                    for index in range(1, count):
+                        inv.replenish(sku, 1, timestamp=float(index))
+                conn = sqlite3.connect(db)
+                self.addCleanup(conn.close)
+                original = {
+                    row[0]: row for row in conn.execute("SELECT * FROM inventory_movements")
+                }
+                self.assertEqual(len(original), count)
+                inv.close()
+
+                inv = InventoryManager(db_path=db)
+                self.addCleanup(inv.close)
+                self.assertEqual(len(inv.movements), min(count, 200))
+                for index in range(added):
+                    result = inv.replenish(sku, 1, timestamp=float(count + index + 1))
+                    self.assertEqual(result["movement"]["movement_id"], f"MOV-{count + index + 1:05d}")
+                stored = {row[0]: row for row in conn.execute("SELECT * FROM inventory_movements")}
+                self.assertEqual(len(stored), count + added)
+                for movement_id, row in original.items():
+                    self.assertEqual(stored[movement_id], row)
+
+    # Sparse IDs and suffixes wider than five digits must survive repeated restarts.
+    def test_movement_sequence_uses_numeric_maximum_with_gaps(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "inv.db"
+            inv = InventoryManager(db_path=db)
+            self.addCleanup(inv.close)
+            inv.replenish("SKU-101", 1)
+            # Force only the numbering boundary; all ledger rows use the business API.
+            inv._mov_seq = 99998
+            result = inv.replenish("SKU-101", 1)
+            self.assertEqual(result["movement"]["movement_id"], "MOV-99999")
+            inv.close()
+            for expected in ("MOV-100000", "MOV-100001"):
+                inv = InventoryManager(db_path=db)
+                self.addCleanup(inv.close)
+                result = inv.replenish("SKU-101", 1)
+                self.assertEqual(result["movement"]["movement_id"], expected)
+                inv.close()
+            conn = sqlite3.connect(db)
+            self.addCleanup(conn.close)
+            self.assertEqual(
+                {row[0] for row in conn.execute("SELECT movement_id FROM inventory_movements")},
+                {"MOV-00001", "MOV-99999", "MOV-100000", "MOV-100001"},
+            )
+
+    # A duplicate must preserve persisted stock, live stock, verification, and history.
+    def test_duplicate_movement_preserves_inventory_and_verification(self) -> None:
+        for operation in ("add", "replenish", "pickup", "delivery"):
+            with self.subTest(operation=operation), tempfile.TemporaryDirectory() as tmp:
+                db = Path(tmp) / "inv.db"
+                inv = InventoryManager(db_path=db)
+                self.addCleanup(inv.close)
+                inv.replenish("SKU-101", 1, timestamp=1.0)
+                conn = sqlite3.connect(db)
+                self.addCleanup(conn.close)
+                old_items = inv.list_items()
+                old_movements = inv.recent_movements(500)
+                old_rows = conn.execute("SELECT * FROM inventory_movements").fetchall()
+                old_item_rows = conn.execute("SELECT * FROM inventory_items ORDER BY sku").fetchall()
+                inv._mov_seq = 0
+                with self.assertRaises(sqlite3.IntegrityError):
+                    if operation == "add":
+                        inv.add_item(sku="SKU-NEW", name="New", quantity=10)
+                    elif operation == "replenish":
+                        inv.replenish("SKU-101", 20, timestamp=2.0)
+                    elif operation == "pickup":
+                        inv.record_pickup_verification(
+                            order_id="order", robot_id="amr_01", pickup_node="pick_1",
+                            sku="SKU-101", timestamp=2.0,
+                        )
+                    else:
+                        inv.record_delivery_verification(
+                            order_id="order", robot_id="amr_01", dropoff_node="drop_1",
+                            sku="SKU-101", timestamp=2.0,
+                        )
+                self.assertEqual(inv.list_items(), old_items)
+                self.assertEqual(inv.recent_movements(500), old_movements)
+                self.assertEqual(conn.execute("SELECT * FROM inventory_movements").fetchall(), old_rows)
+                self.assertEqual(conn.execute("SELECT * FROM inventory_items ORDER BY sku").fetchall(), old_item_rows)
+                self.assertFalse(inv.verification_status("order")["pickup_verified"])
+                self.assertFalse(inv.verification_status("order")["delivery_verified"])
+                assert inv._conn is not None
+                self.assertFalse(inv._conn.in_transaction)
+                inv.replenish("SKU-101", 1, timestamp=3.0)
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM inventory_movements").fetchone()[0], 2)
+
+    # A conflict on the second line must also roll back the first reservation and row.
+    def test_duplicate_movement_rolls_back_reservation_batch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "inv.db"
+            inv = InventoryManager(db_path=db)
+            self.addCleanup(inv.close)
+            ledger = ReservationLedger(inv)
+            # Leave MOV-00001 free so the batch fails only after its first insertion.
+            inv._mov_seq = 1
+            inv.replenish("SKU-101", 1)
+            old_movements = inv.recent_movements(500)
+            inv._mov_seq = 0
+            conn = sqlite3.connect(db)
+            self.addCleanup(conn.close)
+            old_rows = conn.execute("SELECT * FROM inventory_movements").fetchall()
+            with self.assertRaises(sqlite3.IntegrityError):
+                ledger.reserve_order("order", [("SKU-101", 1, "pick_1"), ("SKU-102", 1, "pick_1")])
+            self.assertEqual(ledger.list_reservations(), [])
+            self.assertEqual(ledger._by_order, {})
+            self.assertEqual(inv.recent_movements(500), old_movements)
+            self.assertEqual(conn.execute("SELECT * FROM inventory_reservations").fetchall(), [])
+            self.assertEqual(conn.execute("SELECT * FROM inventory_movements").fetchall(), old_rows)
+            assert inv._conn is not None
+            self.assertFalse(inv._conn.in_transaction)
+            ledger.reserve_order("order", [("SKU-101", 1, "pick_1"), ("SKU-102", 1, "pick_1")])
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM inventory_reservations").fetchone()[0], 2)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM inventory_movements").fetchone()[0], 3)
+
+    # Failed picks and releases must leave both SQLite rows and shared objects intact.
+    def test_duplicate_movement_preserves_reservation_pick_and_release(self) -> None:
+        for operation in ("pick", "release"):
+            with self.subTest(operation=operation), tempfile.TemporaryDirectory() as tmp:
+                db = Path(tmp) / "inv.db"
+                inv = InventoryManager(db_path=db)
+                self.addCleanup(inv.close)
+                ledger = ReservationLedger(inv)
+                reservation = ledger.reserve_order("order", [("SKU-101", 2, "pick_1")])[0]
+                item = inv.items["SKU-101"]
+                old_item, old_reservation = item.to_dict(), reservation.to_dict()
+                old_movements = inv.recent_movements(500)
+                conn = sqlite3.connect(db)
+                self.addCleanup(conn.close)
+                old_rows = conn.execute("SELECT * FROM inventory_movements").fetchall()
+                old_res_rows = conn.execute("SELECT * FROM inventory_reservations").fetchall()
+                old_item_rows = conn.execute("SELECT * FROM inventory_items ORDER BY sku").fetchall()
+                inv._mov_seq = 0
+                with self.assertRaises(sqlite3.IntegrityError):
+                    if operation == "pick":
+                        ledger.commit_pick(
+                            order_id="order", sku="SKU-101", quantity=2, task_id="task",
+                            robot_id="amr_01", location_node="pick_1", timestamp=2.0,
+                        )
+                    else:
+                        ledger.release_order("order", timestamp=2.0)
+                self.assertEqual(item.to_dict(), old_item)
+                self.assertEqual(reservation.to_dict(), old_reservation)
+                self.assertEqual(inv.recent_movements(500), old_movements)
+                self.assertFalse(inv.verification_status("task")["pickup_verified"])
+                self.assertEqual(conn.execute("SELECT * FROM inventory_movements").fetchall(), old_rows)
+                self.assertEqual(conn.execute("SELECT * FROM inventory_reservations").fetchall(), old_res_rows)
+                self.assertEqual(conn.execute("SELECT * FROM inventory_items ORDER BY sku").fetchall(), old_item_rows)
+                assert inv._conn is not None
+                self.assertFalse(inv._conn.in_transaction)
+
+    # A real commit failure must not publish stock, reservations, or a trimmed cache.
+    def test_failed_commit_preserves_inventory_and_full_movement_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            inv = InventoryManager(db_path=Path(tmp) / "inv.db")
+            self.addCleanup(inv.close)
+            inv.add_item(sku="SKU-HISTORY", name="History", quantity=100, max_capacity=1000)
+            # ADD plus these replenishments fills the existing 500-row cache.
+            for index in range(499):
+                inv.replenish("SKU-HISTORY", 1, timestamp=float(index))
+            ledger = ReservationLedger(inv)
+            ledger.reserve_order("existing", [("SKU-HISTORY", 2, "pick_1")])
+            old_items = inv.list_items()
+            old_reservations = ledger.list_reservations()
+            old_movements = inv.recent_movements(500)
+            conn = inv._conn
+            assert conn is not None
+            old_item_rows = conn.execute("SELECT * FROM inventory_items ORDER BY sku").fetchall()
+            old_res_rows = conn.execute("SELECT * FROM inventory_reservations").fetchall()
+            old_rows = conn.execute("SELECT * FROM inventory_movements").fetchall()
+
+            # A deferred foreign key lets INSERT succeed and rejects only the commit.
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute("CREATE TABLE commit_parent (id INTEGER PRIMARY KEY)")
+            conn.execute(
+                "CREATE TABLE commit_child (parent_id INTEGER REFERENCES commit_parent(id) "
+                "DEFERRABLE INITIALLY DEFERRED)"
+            )
+            conn.execute(
+                "CREATE TRIGGER reject_movement_commit AFTER INSERT ON inventory_movements "
+                "BEGIN INSERT INTO commit_child VALUES (1); END"
+            )
+            for operation in ("add", "replenish", "pickup", "delivery", "reserve", "reserved_pick", "release"):
+                with self.subTest(operation=operation):
+                    with self.assertRaisesRegex(sqlite3.IntegrityError, "FOREIGN KEY constraint failed"):
+                        if operation == "add":
+                            inv.add_item(sku="SKU-NEW", name="New")
+                        elif operation == "replenish":
+                            inv.replenish("SKU-HISTORY", 1)
+                        elif operation == "pickup":
+                            inv.record_pickup_verification(
+                                order_id="task", robot_id="amr_01", pickup_node="pick_1",
+                                sku="SKU-HISTORY", timestamp=2.0,
+                            )
+                        elif operation == "delivery":
+                            inv.record_delivery_verification(
+                                order_id="task", robot_id="amr_01", dropoff_node="drop_1",
+                                sku="SKU-HISTORY", timestamp=2.0,
+                            )
+                        elif operation == "reserve":
+                            ledger.reserve_order("new", [("SKU-HISTORY", 1, "pick_1")])
+                        elif operation == "reserved_pick":
+                            ledger.commit_pick(
+                                order_id="existing", sku="SKU-HISTORY", quantity=2, task_id="task",
+                                robot_id="amr_01", location_node="pick_1", timestamp=2.0,
+                            )
+                        else:
+                            ledger.release_order("existing")
+                    self.assertEqual(inv.list_items(), old_items)
+                    self.assertEqual(ledger.list_reservations(), old_reservations)
+                    self.assertEqual(inv.recent_movements(500), old_movements)
+                    self.assertEqual(len(inv.movements), 500)
+                    self.assertFalse(inv.verification_status("task")["pickup_verified"])
+                    self.assertFalse(inv.verification_status("task")["delivery_verified"])
+                    self.assertNotIn("new", ledger._by_order)
+                    self.assertEqual(conn.execute("SELECT * FROM inventory_items ORDER BY sku").fetchall(), old_item_rows)
+                    self.assertEqual(conn.execute("SELECT * FROM inventory_reservations").fetchall(), old_res_rows)
+                    self.assertEqual(conn.execute("SELECT * FROM inventory_movements").fetchall(), old_rows)
+                    self.assertEqual(conn.execute("SELECT * FROM commit_child").fetchall(), [])
+                    self.assertFalse(conn.in_transaction)
+
+            # The same connection remains usable after a failed commit and rollback.
+            conn.execute("DROP TRIGGER reject_movement_commit")
+            inv.replenish("SKU-HISTORY", 1)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM inventory_movements").fetchone()[0], len(old_rows) + 1)
+
+    # Default catalog creation and reset must retain their existing committed rows.
+    def test_default_and_reset_catalog_are_committed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "inv.db"
+            inv = InventoryManager(db_path=db)
+            self.addCleanup(inv.close)
+            conn = sqlite3.connect(db)
+            self.addCleanup(conn.close)
+            self.assertEqual(
+                conn.execute("SELECT sku, quantity FROM inventory_items ORDER BY sku").fetchall(),
+                [(item["sku"], item["quantity"]) for item in inv.list_items()],
+            )
+            inv.replenish("SKU-101", 1)
+            inv.reset_tracking({"pick_1"})
+            self.assertEqual(
+                conn.execute("SELECT sku, quantity FROM inventory_items ORDER BY sku").fetchall(),
+                [(item["sku"], item["quantity"]) for item in inv.list_items()],
+            )
+            self.assertEqual(conn.execute("SELECT * FROM inventory_movements").fetchall(), [])
+
+    # Closing persistence must retain the original ability to update stock in memory.
+    def test_stock_changes_after_close_do_not_use_the_closed_connection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "inv.db"
+            inv = InventoryManager(db_path=db)
+            self.addCleanup(inv.close)
+            conn = sqlite3.connect(db)
+            self.addCleanup(conn.close)
+            before = inv.items["SKU-101"].quantity
+            inv.close()
+            result = inv.replenish("SKU-101", 1)
+            self.assertEqual(result["item"]["quantity"], before + 1)
+            self.assertEqual(len(inv.movements), 1)
+            self.assertEqual(conn.execute("SELECT quantity FROM inventory_items WHERE sku = 'SKU-101'").fetchone()[0], before)
+            self.assertEqual(conn.execute("SELECT * FROM inventory_movements").fetchall(), [])
+
     def test_catalog_low_stock_replenish_and_sqlite_persistence(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             db = Path(tmp) / "inv.db"

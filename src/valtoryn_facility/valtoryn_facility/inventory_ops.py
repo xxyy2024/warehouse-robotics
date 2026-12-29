@@ -10,7 +10,7 @@ from __future__ import annotations
 import threading
 import time
 from collections import Counter
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import Any
 
 from .inventory import InventoryManager, StockMovement
@@ -103,28 +103,33 @@ class ReservationLedger:
         conn = self.inventory._conn
         if conn is None:
             return
-        conn.execute(
-            """
-            INSERT OR REPLACE INTO inventory_reservations
-            (reservation_id, order_id, sku, quantity, location_node, status,
-             committed_qty, created_at, updated_at, note)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                res.reservation_id,
-                res.order_id,
-                res.sku,
-                res.quantity,
-                res.location_node,
-                res.status,
-                res.committed_qty,
-                res.created_at,
-                res.updated_at,
-                res.note,
-            ),
-        )
-        if commit:
-            conn.commit()
+        # A failed reservation write must not leave a pending transaction for the next operation.
+        try:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO inventory_reservations
+                (reservation_id, order_id, sku, quantity, location_node, status,
+                 committed_qty, created_at, updated_at, note)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    res.reservation_id,
+                    res.order_id,
+                    res.sku,
+                    res.quantity,
+                    res.location_node,
+                    res.status,
+                    res.committed_qty,
+                    res.created_at,
+                    res.updated_at,
+                    res.note,
+                ),
+            )
+            if commit:
+                conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
 
     def reserved_for_sku(self, sku: str) -> int:
         sku_clean = sku.strip().upper()
@@ -205,6 +210,8 @@ class ReservationLedger:
                     raise InsufficientStockError(shortages)
 
                 created: list[StockReservation] = []
+                movements: list[StockMovement] = []
+                # Keep the batch private until every reservation and movement commits.
                 for sku, qty, loc in cleaned:
                     self._seq += 1
                     rid = f"RSV-{self._seq:05d}"
@@ -221,28 +228,25 @@ class ReservationLedger:
                         updated_at=ts,
                         note=f"Reserved {qty}x {sku} for {order_id}",
                     )
-                    self.reservations[rid] = res
-                    self._by_order.setdefault(order_id, []).append(rid)
                     self._persist_reservation(res, commit=False)
-                    self.inventory._record_movement(
-                        StockMovement(
-                            movement_id=self.inventory._next_mov_id(),
-                            timestamp=ts,
-                            sku=sku,
-                            movement_type="RESERVE",
-                            delta=0,
-                            quantity_after=item.quantity,
-                            order_id=order_id,
-                            location_node=res.location_node,
-                            barcode_scanned=item.barcode,
-                            verified=True,
-                            note=f"Reserved {qty}x {sku} ({rid})",
-                        )
+                    mov = StockMovement(
+                        movement_id=self.inventory._next_mov_id(),
+                        timestamp=ts,
+                        sku=sku,
+                        movement_type="RESERVE",
+                        delta=0,
+                        quantity_after=item.quantity,
+                        order_id=order_id,
+                        location_node=res.location_node,
+                        barcode_scanned=item.barcode,
+                        verified=True,
+                        note=f"Reserved {qty}x {sku} ({rid})",
                     )
+                    self.inventory._record_movement(mov)
                     created.append(res)
+                    movements.append(mov)
                 if in_tx and conn is not None:
                     conn.commit()
-                return created
             except Exception:
                 if in_tx and conn is not None:
                     try:
@@ -250,6 +254,13 @@ class ReservationLedger:
                     except Exception:
                         pass
                 raise
+            # Publish only committed reservations, preserving their original order.
+            for res in created:
+                self.reservations[res.reservation_id] = res
+                self._by_order.setdefault(order_id, []).append(res.reservation_id)
+            for mov in movements:
+                self.inventory._cache_movement(mov)
+            return created
 
     def commit_pick(
         self,
@@ -279,28 +290,26 @@ class ReservationLedger:
             item = self.inventory.items.get(sku_clean)
             if item is None:
                 return None
+            # Stage reservation changes without mutating objects held by callers.
+            updated_target = None
             if target is not None:
                 remaining = max(0, target.quantity - target.committed_qty)
                 deduct = min(qty, remaining, item.quantity)
-                target.committed_qty += deduct
-                target.updated_at = ts
-                if target.committed_qty >= target.quantity:
-                    target.status = "COMMITTED"
-                self._persist_reservation(target)
+                updated_target = replace(
+                    target, committed_qty=target.committed_qty + deduct, updated_at=ts,
+                )
+                if updated_target.committed_qty >= updated_target.quantity:
+                    updated_target.status = "COMMITTED"
             else:
                 deduct = min(qty, item.quantity)
-            item.quantity = max(0, item.quantity - deduct)
-            item.updated_at = ts
-            self.inventory._persist_item(item)
-            if task_id:
-                self.inventory._verified_pickups[task_id] = sku_clean
+            updated_item = replace(item, quantity=max(0, item.quantity - deduct), updated_at=ts)
             mov = StockMovement(
                 movement_id=self.inventory._next_mov_id(),
                 timestamp=ts,
                 sku=sku_clean,
                 movement_type="VERIFY_PICK",
                 delta=-deduct,
-                quantity_after=item.quantity,
+                quantity_after=updated_item.quantity,
                 robot_id=robot_id,
                 order_id=task_id or order_id,
                 location_node=location_node,
@@ -308,7 +317,19 @@ class ReservationLedger:
                 verified=True,
                 note=f"Committed {deduct}x {sku_clean} for {order_id}",
             )
-            self.inventory._record_movement(mov)
+            # A ledger conflict must roll back both the reservation and physical stock.
+            if updated_target is not None:
+                self._persist_reservation(updated_target, commit=False)
+            self.inventory._persist_stock_change(updated_item, mov)
+            # Update the existing objects only after all related writes commit.
+            if target is not None and updated_target is not None:
+                target.committed_qty = updated_target.committed_qty
+                target.status = updated_target.status
+                target.updated_at = updated_target.updated_at
+            item.quantity, item.updated_at = updated_item.quantity, updated_item.updated_at
+            if task_id:
+                self.inventory._verified_pickups[task_id] = sku_clean
+            self.inventory._cache_movement(mov)
             return mov
 
     def release_order(
@@ -327,27 +348,34 @@ class ReservationLedger:
                 if res is None or res.status != "ACTIVE":
                     continue
                 unpicked = max(0, res.quantity - res.committed_qty)
-                res.status = "RELEASED"
-                res.updated_at = ts
-                res.note = reason
-                self._persist_reservation(res)
+                # Stage this release while retaining the existing per-reservation boundary.
+                updated_res = replace(res, status="RELEASED", updated_at=ts, note=reason)
                 item = self.inventory.items.get(res.sku)
+                mov = None
                 if item is not None:
-                    self.inventory._record_movement(
-                        StockMovement(
-                            movement_id=self.inventory._next_mov_id(),
-                            timestamp=ts,
-                            sku=res.sku,
-                            movement_type="RELEASE",
-                            delta=0,
-                            quantity_after=item.quantity,
-                            order_id=order_id,
-                            location_node=res.location_node,
-                            barcode_scanned=item.barcode,
-                            verified=True,
-                            note=f"Released {unpicked}x {res.sku} ({reason})",
-                        )
+                    mov = StockMovement(
+                        movement_id=self.inventory._next_mov_id(),
+                        timestamp=ts,
+                        sku=res.sku,
+                        movement_type="RELEASE",
+                        delta=0,
+                        quantity_after=item.quantity,
+                        order_id=order_id,
+                        location_node=res.location_node,
+                        barcode_scanned=item.barcode,
+                        verified=True,
+                        note=f"Released {unpicked}x {res.sku} ({reason})",
                     )
+                # Keep standalone persistence when no matching item has a ledger row.
+                if mov is None:
+                    self._persist_reservation(updated_res)
+                else:
+                    self._persist_reservation(updated_res, commit=False)
+                    self.inventory._persist_stock_change(None, mov)
+                # A failed ledger insert leaves the shared reservation active.
+                res.status, res.updated_at, res.note = updated_res.status, updated_res.updated_at, updated_res.note
+                if mov is not None:
+                    self.inventory._cache_movement(mov)
                 released.append(res)
         return released
 
